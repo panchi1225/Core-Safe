@@ -104,6 +104,22 @@ test('existing saves stay in drafts; public staff edits/deletes preserve their s
   assert.deepEqual(writes.map(w=>w.ref.collection), ['drafts','drafts','publicNewcomerSubmissions','publicNewcomerSubmissions','drafts']);
   assert.equal(writes[2].op, 'update'); assert.equal(writes[2].data.createdAt, undefined); assert.equal(writes[2].data.token, undefined); assert.equal(writes[2].data.lastModified, 'server-time'); assert.equal(writes[1].data.data.old, true);
 });
+test('unsigned staff temporary drafts preserve missing fields and resave to the same internal document', async () => {
+  globalThis.sdkMock = { writes: [] };
+  const data = { ...INITIAL_NEWCOMER_SURVEY_REPORT, project: '架空現場', nameSei: '架空', nameMei: '',
+    signatureDataUrl: null, healthCheckYear: null, healthCheckMonth: null, experienceYears: 0 };
+  const id = await service.saveDraft(null, 'NEWCOMER_SURVEY', data);
+  await service.saveDraft(id, 'NEWCOMER_SURVEY', { ...data, nameMei: '作業員' });
+  const [created, updated] = globalThis.sdkMock.writes;
+  assert.equal(created.ref.collection, 'drafts');
+  assert.equal(updated.ref.collection, 'drafts');
+  assert.equal(updated.ref.id, id);
+  assert.equal(updated.data.data.signatureDataUrl, null);
+  assert.equal(updated.data.data.healthCheckYear, null);
+  assert.equal(updated.data.data.experienceYears, 0);
+  assert.equal(updated.data.data.nameMei, '作業員');
+});
+
 test('public submit writes only dedicated collection and never fetches private data or submitted document', async () => {
   globalThis.sdkMock = { writes: [], getDocs(){throw new Error('No lists allowed');}, getDoc(){throw new Error('No reads after submit');} };
   const id = publicService.newSubmissionId(); await publicService.submitPublicNewcomerSurvey(id, form, { ...INITIAL_NEWCOMER_SURVEY_REPORT, project: 'forged', director: 'forged', company: '会社', companyInputType: 'master' });
