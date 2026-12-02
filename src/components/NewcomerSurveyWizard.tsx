@@ -4,7 +4,7 @@ import { MasterData, NewcomerSurveyReportData, INITIAL_NEWCOMER_SURVEY_REPORT, Q
 import { employeeSurveyFields, MATSUURA_COMPANY } from '../utils/employeeAutofill';
 import { newcomerStep1Errors, NEWCOMER_REQUIRED_LABELS, NewcomerRequiredField } from '../utils/newcomerValidation';
 import PublicEmployeeAutofill from './PublicEmployeeAutofill';
-import { PublicNewcomerForm } from '../utils/newcomerAccess';
+import { PublicNewcomerForm, reportLocation } from '../utils/newcomerAccess';
 import { newSubmissionId, submitPublicNewcomerSurvey } from '../services/publicNewcomerService';
 import SignatureCanvas from './SignatureCanvas';
 import { sanitizeReportData } from '../utils/reportRestore';
@@ -105,6 +105,10 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
   const [showPreview, setShowPreview] = useState(initialStep === 99);
   const isDirectPreview = initialStep === 99;
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [temporarySaveNotice, setTemporarySaveNotice] = useState<{ error: boolean; message: string } | null>(null);
+  // Public submissions must keep their signature-required schema. Only the
+  // staff route (behind StaffGate) can create/resume an internal draft.
+  const canTemporarilySave = !isPublicEntry && (!draftId || reportLocation(draftId).collection === 'drafts');
   const [previewScale, setPreviewScale] = useState(1);
   
   const [employees, setEmployees] = useState<EmployeeData[]>([]);
@@ -137,7 +141,7 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
   const latestReport = useRef(report);
   latestReport.current = report;
   const composingInput = useRef<HTMLInputElement | null>(null);
-  const pendingNext = useRef<{ timeStamp?: number } | null>(null);
+  const pendingAction = useRef<{ kind: 'next'; timeStamp?: number } | { kind: 'temporarySave' } | null>(null);
   const lastAdvanceAt = useRef<number | null>(null);
 
   const focusField = (key: string) => {
@@ -212,8 +216,9 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
     // onChange/compositionend and Next can run before React commits a render.
     const nextReport = { ...latestReport.current, ...updates };
     latestReport.current = nextReport;
-    setReport(prev => ({ ...prev, ...updates })); 
-    setSaveStatus('idle'); 
+    setReport(nextReport);
+    setSaveStatus(previous => previous === 'saving' ? 'saving' : 'idle');
+    setTemporarySaveNotice(null);
     setHasUnsavedChanges(true); 
     setErrors(previous => {
       const remaining = newcomerStep1Errors(nextReport);
@@ -221,7 +226,9 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
     });
   };
   
-  const updateQual = (key: keyof Qualifications, value: any) => { setReport(prev => ({ ...prev, qualifications: { ...prev.qualifications, [key]: value } })); setSaveStatus('idle'); setHasUnsavedChanges(true); };
+  const updateQual = (key: keyof Qualifications, value: any) => {
+    updateReport({ qualifications: { ...latestReport.current.qualifications, [key]: value } });
+  };
   
   const handleEmployeeSelect = (empId: string) => {
     setSelectedEmployeeId(empId);
@@ -263,7 +270,7 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
 
   const handleNext = (event?: React.MouseEvent<HTMLButtonElement>) => {
     if (composingInput.current) {
-      pendingNext.current = { timeStamp: event?.timeStamp };
+      pendingAction.current = { kind: 'next', timeStamp: event?.timeStamp };
       // Let the IME commit before validating; compositionend resumes this tap.
       composingInput.current.blur();
       return;
@@ -277,14 +284,44 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
     const key = input.dataset.surveyField as NewcomerRequiredField;
     composingInput.current = null;
     updateReport({ [key]: input.value });
-    const pending = pendingNext.current;
-    pendingNext.current = null;
-    if (pending) advanceStep(pending.timeStamp);
+    const pending = pendingAction.current;
+    pendingAction.current = null;
+    if (pending?.kind === 'next') advanceStep(pending.timeStamp);
+    if (pending?.kind === 'temporarySave') void handleTemporarySave();
   };
 
   const handleBack = () => {
     lastAdvanceAt.current = null;
     setStep(prev => Math.max(prev - 1, 1));
+  };
+
+  const handleTemporarySave = async () => {
+    if (!canTemporarilySave || submitBusy.current || submitted.current) return;
+    if (composingInput.current) {
+      pendingAction.current = { kind: 'temporarySave' };
+      composingInput.current.blur();
+      return;
+    }
+    const snapshot = latestReport.current;
+    submitBusy.current = true;
+    setSaveStatus('saving');
+    setTemporarySaveNotice(null);
+    try {
+      const { saveDraft } = await import('../services/firebaseService');
+      const fullName = (snapshot.nameSei || '') + (snapshot.nameMei || '');
+      const newId = await saveDraft(draftId, 'NEWCOMER_SURVEY', { ...snapshot, name: fullName || '氏名未入力' });
+      setDraftId(newId);
+      // Edits made while the request was pending have not been saved yet.
+      const unchanged = latestReport.current === snapshot;
+      setSaveStatus(unchanged ? 'saved' : 'idle');
+      if (unchanged) setHasUnsavedChanges(false);
+      setTemporarySaveNotice({ error: false, message: unchanged
+        ? '一時保存しました。ホームの「一時保存データから再開」から編集を再開できます。署名・通常の保存はまだ完了していません。'
+        : '保存開始時点の内容を一時保存しました。その後の変更は未保存です。もう一度「一時保存」を押してください。' });
+    } catch {
+      setSaveStatus('idle');
+      setTemporarySaveNotice({ error: true, message: '一時保存に失敗しました。入力内容は画面に残っています。通信状態とログイン状態を確認して、もう一度お試しください。' });
+    } finally { submitBusy.current = false; }
   };
   
   const handleSave = async () => { 
@@ -721,9 +758,9 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
 
   return (
     <>
-      <div className="no-print min-h-screen pb-24 bg-gray-50">
+      <div className={`no-print min-h-screen ${canTemporarilySave ? 'pb-64' : 'pb-24'} bg-gray-50`}>
         <header className="bg-slate-800 text-white p-4 shadow-md sticky top-0 z-10 flex justify-between items-center">
-          <div className="flex items-center gap-3">{!isPublicEntry && <button onClick={handleHomeClick} className="text-white hover:text-gray-300"><i className="fa-solid fa-house"></i></button>}<h1 className="text-lg font-bold"><i className="fa-solid fa-person-circle-question mr-2"></i>新規入場者アンケート</h1></div>
+          <div className="flex items-center gap-3">{!isPublicEntry && <button aria-label="ホームに戻る" onClick={handleHomeClick} className="text-white hover:text-gray-300"><i className="fa-solid fa-house"></i></button>}<h1 className="text-lg font-bold"><i className="fa-solid fa-person-circle-question mr-2"></i>新規入場者アンケート</h1></div>
           {/* 設定ボタン削除済み */}
         </header>
         <div className="bg-white p-4 shadow-sm mb-4"><div className="flex justify-between text-xs font-bold text-gray-400 mb-2"><span className={step >= 1 ? "text-purple-600" : ""}>基本情報</span><span className={step >= 2 ? "text-purple-600" : ""}>資格</span><span className={step >= 3 ? "text-purple-600" : ""}>誓約・署名</span></div><div className="w-full bg-gray-200 h-2 rounded-full overflow-hidden"><div className="bg-purple-600 h-full transition-all duration-300" style={{ width: `${step * 33.3}%` }}></div></div></div>
@@ -731,20 +768,25 @@ const NewcomerSurveyWizard: React.FC<Props> = ({ initialData, initialDraftId, in
           const input = event.target as HTMLInputElement;
           if (input.tagName === 'INPUT' && input.dataset.surveyField) {
             composingInput.current = input;
-            pendingNext.current = null;
+            pendingAction.current = null;
           }
         }} onCompositionEnd={handleCompositionEnd} className="mx-auto p-4 bg-white shadow-lg rounded-lg max-w-3xl min-h-[60vh]">
            {step === 1 && renderStep1()}{step === 2 && renderStep2()}{step === 3 && renderStep3()}</main>
-        <footer className="fixed bottom-0 left-0 w-full bg-white border-t p-4 flex justify-between items-center shadow-md z-20">
-          <div className="flex items-center gap-2"><button onClick={handleBack} disabled={step === 1} className={`px-4 py-3 rounded-lg font-bold ${step === 1 ? 'text-gray-300' : 'text-gray-600 bg-gray-100'}`}>戻る</button></div>
+        <footer className="fixed bottom-0 left-0 w-full bg-white border-t p-4 shadow-md z-20 space-y-2">
+          {temporarySaveNotice && <p role={temporarySaveNotice.error ? 'alert' : 'status'} className={`text-sm font-bold ${temporarySaveNotice.error ? 'text-red-700' : 'text-slate-700'}`}>{temporarySaveNotice.message}</p>}
+          <div className="flex flex-wrap justify-between items-center gap-2">
+          <div className="flex items-center gap-2"><button onClick={handleBack} disabled={step === 1} className={`px-4 py-3 rounded-lg font-bold ${step === 1 ? 'text-gray-300' : 'text-gray-600 bg-gray-100'}`}>戻る</button>
+            {canTemporarilySave && <button type="button" disabled={saveStatus === 'saving'} onClick={handleTemporarySave} className="px-4 py-3 border border-purple-600 text-purple-700 bg-purple-50 rounded-lg font-bold hover:bg-purple-100 disabled:opacity-50">{saveStatus === 'saving' ? '保存中…' : '一時保存'}</button>}
+          </div>
           {step < 3 ? (
              <button onClick={handleNext} className="px-4 sm:px-8 py-3 bg-purple-600 text-white rounded-lg font-bold shadow hover:bg-purple-700 flex items-center">次へ <i className="fa-solid fa-chevron-right ml-2"></i></button>
           ) : (
-             <div className="flex gap-4">
+             <div className="flex flex-wrap gap-2">
                <button disabled={saveStatus === 'saving' || (isPublicEntry && saveStatus === 'saved')} onClick={handleSave} className="px-4 sm:px-8 py-3 bg-red-600 text-white rounded-lg font-bold shadow hover:bg-red-700 flex items-center"><i className="fa-solid fa-save mr-2"></i> 保存</button>
                <button onClick={handlePreviewClick} className="px-4 sm:px-8 py-3 bg-cyan-600 text-white rounded-lg font-bold shadow hover:bg-cyan-700 flex items-center"><i className="fa-solid fa-file-pdf mr-2"></i> プレビュー</button>
              </div>
           )}
+          </div>
         </footer>
       </div>
       

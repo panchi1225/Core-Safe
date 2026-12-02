@@ -75,6 +75,20 @@ for (const uid of ['outsider','disabled']) {
   test(`${uid} cannot read internal data despite Authentication`, async () => { for (const name of ['drafts','employees','masterData','diagramImages','publicNewcomerSubmissions']) await assertFails(getDocs(collection(user(uid), name))); });
 }
 test('anonymous cannot create an internal draft', async () => { await assertFails(setDoc(doc(anon(), 'drafts/new'), { type: 'NEWCOMER_SURVEY', data: payload() })); });
+
+test('unsigned incomplete newcomer drafts are writable only by active staff; public submission still needs a signature', async () => {
+  const data = { ...payload(), nameMei: '', address: '', experienceYears: null, healthCheckYear: null, signatureDataUrl: null };
+  const draft = { type: 'NEWCOMER_SURVEY', data, lastModified: Timestamp.now() };
+  for (const db of [anon(), user('outsider'), user('disabled')]) await assertFails(setDoc(doc(db, 'drafts/unsigned'), draft));
+  const db = user();
+  await assertSucceeds(setDoc(doc(db, 'drafts/unsigned'), draft));
+  assert.deepEqual((await assertSucceeds(getDocFromServer(doc(db, 'drafts/unsigned')))).data().data, data);
+  await assertSucceeds(updateDoc(doc(db, 'drafts/unsigned'), { 'data.nameMei': '架空作業員' }));
+  await seed('staffUsers/staff', { active: false });
+  await assertFails(updateDoc(doc(db, 'drafts/unsigned'), { 'data.nameMei': '変更不可' }));
+  const body = submission(); body.data.signatureDataUrl = null;
+  await assertFails(send(body, 'unsigned-public'));
+});
 test('active staff can use all internal collections', async () => { for (const name of ['drafts','employees','masterData','diagramImages']) { await assertSucceeds(getDocs(collection(user(), name))); await assertSucceeds(setDoc(doc(user(), name, 'new'), { value: 'staff edit' })); await assertSucceeds(deleteDoc(doc(user(), name, 'new'))); } });
 test('users can check only their own staff permission and cannot self-promote', async () => { await assertFails(setDoc(doc(anon(), 'staffUsers/new'), { active: true })); await assertSucceeds(getDoc(doc(user('outsider'), 'staffUsers/outsider'))); await assertFails(getDoc(doc(user('outsider'), 'staffUsers/staff'))); for (const uid of ['outsider','disabled','staff']) { await assertFails(setDoc(doc(user(uid), 'staffUsers', uid), { active: true })); await assertFails(getDocs(collection(user(uid), 'staffUsers'))); } });
 test('valid token permits one public config get but never list', async () => { const value = await assertSucceeds(getDoc(doc(anon(), 'publicNewcomerForms', token))); assert.equal(value.data().createdBy, 'staff'); await assertFails(getDocs(collection(anon(), 'publicNewcomerForms'))); });
